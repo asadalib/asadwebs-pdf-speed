@@ -53,6 +53,7 @@ import com.asadwebs.pdfspeed.ui.*
 import android.provider.OpenableColumns
 import com.asadwebs.pdfspeed.viewer.PdfSource
 import com.asadwebs.pdfspeed.viewer.PdfViewerScreen
+import com.asadwebs.pdfspeed.scan.AnnotateScreen
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.*
@@ -311,6 +312,7 @@ fun HomeScreen(latest: Doc?, nav: NavController, onScanNew: () -> Unit = {}) {
 fun LibraryScreen(docs: List<Doc>, store: DocStore, onChanged: () -> Unit, nav: NavController) {
     val libContext = LocalContext.current
     var filter by remember { mutableStateOf("All") }
+    var query by remember { mutableStateOf("") }
     val importLauncher = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         if (uri != null) {
             Toast.makeText(libContext, "Importing PDF…", Toast.LENGTH_SHORT).show()
@@ -325,12 +327,11 @@ fun LibraryScreen(docs: List<Doc>, store: DocStore, onChanged: () -> Unit, nav: 
         }
     }
     val shown = docs.filter {
-        when (filter) {
-            "Scans" -> true
+        (when (filter) {
             "Edited" -> it.edited
             "Starred" -> it.starred
             else -> true
-        }
+        }) && (query.isBlank() || it.name.contains(query.trim(), ignoreCase = true))
     }
     LazyColumn(Modifier.fillMaxSize().padding(horizontal = 18.dp), contentPadding = PaddingValues(bottom = 120.dp)) {
         item {
@@ -345,11 +346,20 @@ fun LibraryScreen(docs: List<Doc>, store: DocStore, onChanged: () -> Unit, nav: 
                 }
             }
             Spacer(Modifier.height(10.dp))
+            OutlinedTextField(
+                value = query, onValueChange = { query = it },
+                placeholder = { Text("Search documents…") },
+                singleLine = true,
+                shape = RoundedCornerShape(999.dp),
+                colors = OutlinedTextFieldDefaults.colors(focusedBorderColor = Gold, unfocusedBorderColor = Line, focusedContainerColor = CardBg, unfocusedContainerColor = CardBg),
+                modifier = Modifier.fillMaxWidth()
+            )
+            Spacer(Modifier.height(10.dp))
             OutlinedButton(onClick = { importLauncher.launch("application/pdf") }, shape = RoundedCornerShape(999.dp)) { Text("Import PDF") }
             Spacer(Modifier.height(8.dp))
         }
         if (shown.isEmpty()) {
-            item { Text(if (docs.isEmpty()) "Nothing here yet. Scan a document and it will appear in this library." else "Nothing in $filter yet.", color = Muted, fontSize = 14.sp, modifier = Modifier.padding(top = 18.dp)) }
+            item { Text(if (query.isNotBlank()) "No document matches your search." else if (docs.isEmpty()) "Nothing here yet. Scan a document and it will appear in this library." else "Nothing in $filter yet.", color = Muted, fontSize = 14.sp, modifier = Modifier.padding(top = 18.dp)) }
         }
         items(shown, key = { it.id }) { doc ->
             Row(Modifier.fillMaxWidth().clickable { nav.navigate("doc/${doc.id}") }.padding(vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -466,6 +476,7 @@ fun MeScreen(docCount: Int) {
 fun DocScreen(doc: Doc, store: DocStore, onChanged: () -> Unit, nav: NavController, onAddPage: () -> Unit = {}, onViewPdf: (java.io.File) -> Unit = {}) {
     val context = LocalContext.current
     var confirmDelete by remember { mutableStateOf(false) }
+    var annotateIdx by remember { mutableStateOf<Int?>(null) }
     LazyColumn(Modifier.fillMaxSize().padding(horizontal = 18.dp), contentPadding = PaddingValues(bottom = 40.dp)) {
         item {
             Spacer(Modifier.height(14.dp))
@@ -484,6 +495,7 @@ fun DocScreen(doc: Doc, store: DocStore, onChanged: () -> Unit, nav: NavControll
                         Spacer(Modifier.weight(1f))
                         TextButton(onClick = { store.movePage(doc.id, idx, -1); onChanged() }, enabled = idx > 0) { Text("↑ Up") }
                         TextButton(onClick = { store.movePage(doc.id, idx, 1); onChanged() }, enabled = idx < doc.pages.size - 1) { Text("↓ Down") }
+                        TextButton(onClick = { annotateIdx = idx }) { Text("Annotate") }
                         TextButton(onClick = { store.deletePage(doc.id, idx); onChanged() }, enabled = doc.pages.size > 1) { Text("Remove", color = Color(0xFFB3352B)) }
                     }
                 }
@@ -517,6 +529,15 @@ fun DocScreen(doc: Doc, store: DocStore, onChanged: () -> Unit, nav: NavControll
                 context.startActivity(Intent.createChooser(intent, "Share PDF"))
             }, shape = RoundedCornerShape(999.dp), modifier = Modifier.fillMaxWidth()) { Text("Export PDF") }
             TextButton(onClick = { confirmDelete = true }) { Text("Delete document", color = Color(0xFFB3352B)) }
+        }
+    }
+    annotateIdx?.let { ai ->
+        if (ai in doc.pages.indices) {
+            AnnotateScreen(
+                imagePath = doc.pages[ai],
+                onSave = { f -> store.replacePage(doc.id, ai, f); onChanged(); annotateIdx = null },
+                onCancel = { annotateIdx = null }
+            )
         }
     }
     if (confirmDelete) {

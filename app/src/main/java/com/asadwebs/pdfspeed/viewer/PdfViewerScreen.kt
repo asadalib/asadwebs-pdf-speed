@@ -11,8 +11,10 @@ import android.widget.Toast
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.gestures.rememberTransformableState
-import androidx.compose.foundation.gestures.transformable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
@@ -197,7 +199,11 @@ fun PdfViewerScreen(source: PdfSource, onClose: () -> Unit) {
                             bitmap = cache[page],
                             isCurrent = page == pagerState.currentPage,
                             onZoomChange = { locked -> pagerLocked = locked },
-                            onWantHiRes = { scope.launch { ensurePage(page, true) } }
+                            onWantHiRes = { scope.launch { ensurePage(page, true) } },
+                            onTapZone = { dir ->
+                                val target = (pagerState.currentPage + dir).coerceIn(0, pageCount - 1)
+                                if (target != pagerState.currentPage) scope.launch { pagerState.animateScrollToPage(target) }
+                            }
                         )
                     }
                     Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -224,19 +230,10 @@ fun PdfViewerScreen(source: PdfSource, onClose: () -> Unit) {
 }
 
 @Composable
-private fun PdfPage(bitmap: Bitmap?, isCurrent: Boolean, onZoomChange: (Boolean) -> Unit, onWantHiRes: () -> Unit) {
+private fun PdfPage(bitmap: Bitmap?, isCurrent: Boolean, onZoomChange: (Boolean) -> Unit, onWantHiRes: () -> Unit, onTapZone: (Int) -> Unit = {}) {
     var scale by remember { mutableStateOf(1f) }
     var offset by remember { mutableStateOf(Offset.Zero) }
     var boxSize by remember { mutableStateOf(IntSize.Zero) }
-    val tState = rememberTransformableState { zoom, pan, _ ->
-        val newScale = (scale * zoom).coerceIn(1f, 5f)
-        scale = newScale
-        offset = if (newScale > 1f && boxSize != IntSize.Zero) {
-            val maxX = boxSize.width * (newScale - 1f) / 2f
-            val maxY = boxSize.height * (newScale - 1f) / 2f
-            Offset((offset.x + pan.x).coerceIn(-maxX, maxX), (offset.y + pan.y).coerceIn(-maxY, maxY))
-        } else Offset.Zero
-    }
     LaunchedEffect(scale, isCurrent) {
         if (isCurrent) onZoomChange(scale > 1.01f)
         if (scale > 1.8f) onWantHiRes()
@@ -245,11 +242,47 @@ private fun PdfPage(bitmap: Bitmap?, isCurrent: Boolean, onZoomChange: (Boolean)
         Modifier.fillMaxSize()
             .onSizeChanged { boxSize = it }
             .pointerInput(Unit) {
-                detectTapGestures(onDoubleTap = {
-                    if (scale > 1.01f) { scale = 1f; offset = Offset.Zero } else scale = 2.5f
-                })
+                detectTapGestures(
+                    onDoubleTap = {
+                        if (scale > 1.01f) { scale = 1f; offset = Offset.Zero } else scale = 2.5f
+                    },
+                    onTap = { pos ->
+                        // At fit size, tapping the page's edge turns the
+                        // page — the buttons are no longer the only way.
+                        if (scale <= 1.01f) {
+                            when {
+                                pos.x < size.width * 0.22f -> onTapZone(-1)
+                                pos.x > size.width * 0.78f -> onTapZone(1)
+                            }
+                        }
+                    }
+                )
             }
-            .transformable(tState),
+            .pointerInput(Unit) {
+                // Pinch zoom + pan of a zoomed page. Single-finger drags
+                // at fit size are deliberately NOT consumed here, so the
+                // pager's swipe can take them — the old transformable()
+                // layer swallowed every drag, which is why only the
+                // Prev/Next buttons could turn a page.
+                awaitEachGesture {
+                    awaitFirstDown(requireUnconsumed = false)
+                    do {
+                        val event = awaitPointerEvent()
+                        val pointers = event.changes.count { it.pressed }
+                        if (pointers >= 2 || scale > 1.01f) {
+                            val newScale = (scale * event.calculateZoom()).coerceIn(1f, 5f)
+                            scale = newScale
+                            val pan = event.calculatePan()
+                            offset = if (newScale > 1f && boxSize != IntSize.Zero) {
+                                val maxX = boxSize.width * (newScale - 1f) / 2f
+                                val maxY = boxSize.height * (newScale - 1f) / 2f
+                                Offset((offset.x + pan.x).coerceIn(-maxX, maxX), (offset.y + pan.y).coerceIn(-maxY, maxY))
+                            } else Offset.Zero
+                            event.changes.forEach { it.consume() }
+                        }
+                    } while (event.changes.any { it.pressed })
+                }
+            },
         contentAlignment = Alignment.Center
     ) {
         if (bitmap != null) {

@@ -30,3 +30,9 @@ Checked against app code 2026-11-08 (native Kotlin app, com.asadwebs.pdfspeed).
 
 ## Our edge vs CamScanner (already true today)
 - No watermark on free scans, no ads, no feature paywalls, everything on-device.
+
+## 2026-11-17 — Viewer touch + Batch scan + Annotation pack (owner orders)
+- PDF viewer: page turns by SWIPE and by tapping the page edges (left/right) as well as the buttons — the old transformable() layer swallowed every drag, so only buttons worked. Pinch zoom / double-tap / hi-res re-render unchanged.
+- Scanner: "⇉ Batch" pill (ON by default) — every capture is auto-processed with the mode's filter and the camera is instantly ready for the next page; no Next page / Add page tapping inside a session. OFF returns to the crop → review flow, untouched.
+- Annotation pack per page (DocScreen → Annotate): pen (black/red/blue), translucent highlighter, tappable text notes, Undo/Clear; Save bakes the marks into the page image (DocStore.replacePage).
+- Library: search documents by name.

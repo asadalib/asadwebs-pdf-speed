@@ -133,6 +133,24 @@ class DocStore(private val context: Context) {
         save(docs)
     }
 
+    /** Swaps one page's image for a new file (the annotation editor's baked
+     *  output). The replacement lands under a fresh name so every thumbnail
+     *  keyed on the old path reloads instead of showing the pre-edit page. */
+    fun replacePage(docId: String, index: Int, newFile: File) {
+        val docs = load().toMutableList()
+        val idx = docs.indexOfFirst { it.id == docId }
+        if (idx < 0) return
+        val doc = docs[idx]
+        if (index !in doc.pages.indices) return
+        val dest = File(docsDir, "${doc.id}/annotated_${System.currentTimeMillis()}.jpg")
+        newFile.copyTo(dest, overwrite = true)
+        val oldPath = doc.pages[index]
+        val pages = doc.pages.toMutableList(); pages[index] = dest.absolutePath
+        docs[idx] = doc.copy(pages = pages, edited = true)
+        save(docs)
+        if (oldPath != dest.absolutePath) try { File(oldPath).delete() } catch (e: Exception) { }
+    }
+
     /** Renders every page of a picked PDF to JPEGs and files it as a document. */
     fun importPdf(uri: Uri): Doc? {
         val fd = try { context.contentResolver.openFileDescriptor(uri, "r") } catch (e: Exception) { null } ?: return null

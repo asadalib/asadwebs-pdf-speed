@@ -98,7 +98,7 @@ private class Stab {
  *  callbacks always run on the main executor (an earlier crash came from
  *  navigating off a background thread). */
 @Composable
-fun ScannerScreen(onCaptured: (File, String) -> Unit, onClose: () -> Unit, backSide: Boolean = false, enabled: Boolean = true) {
+fun ScannerScreen(onCaptured: (File, String) -> Unit, onClose: () -> Unit, backSide: Boolean = false, enabled: Boolean = true, batchMode: Boolean = false, onBatchChange: (Boolean) -> Unit = {}, resetToken: Int = 0) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     var hasPermission by remember {
@@ -124,7 +124,7 @@ fun ScannerScreen(onCaptured: (File, String) -> Unit, onClose: () -> Unit, backS
 
     // The crop/review overlay just lifted: clear the per-capture state so
     // detection and auto-capture run again for the next page.
-    LaunchedEffect(enabled) {
+    LaunchedEffect(enabled, resetToken) {
         if (enabled) {
             busyState = false
             frozenState = false
@@ -366,6 +366,8 @@ fun ScannerScreen(onCaptured: (File, String) -> Unit, onClose: () -> Unit, backS
                 }
                 Spacer(Modifier.width(6.dp))
                 TogglePill("▦ Grid", grid) { grid = !grid }
+                Spacer(Modifier.width(6.dp))
+                TogglePill("⇉ Batch", batchMode) { onBatchChange(!batchMode) }
             }
             Row(
                 Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 4.dp),

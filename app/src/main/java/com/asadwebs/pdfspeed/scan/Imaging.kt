@@ -628,5 +628,23 @@ object Imaging {
         return Bitmap.createBitmap(bmp, 0, 0, half, bmp.height) to
             Bitmap.createBitmap(bmp, half, 0, bmp.width - half, bmp.height)
     }
+
+    /** Batch mode's pipeline: exactly the Review screen's math with no
+     *  stop in between — orient, cap at 3000px, detect corners (near-full
+     *  frame fallback), warp, apply the mode's filter, save. Blocking;
+     *  call it on an IO dispatcher. */
+    fun processAuto(src: File, filter: ScanFilter, outDir: File): File {
+        val raw = loadOriented(src)
+        val m = downscaleTo(raw, 3000)
+        if (m !== raw) raw.recycle()
+        val c = detectCorners(m) ?: arrayOf(
+            PointF(0.03f, 0.03f), PointF(0.97f, 0.03f),
+            PointF(0.97f, 0.97f), PointF(0.03f, 0.97f)
+        )
+        val done = applyFilter(warp(m, c), filter)
+        val f = File(outDir, "page_${System.currentTimeMillis()}.jpg")
+        saveJpeg(done, f)
+        return f
+    }
 }
 

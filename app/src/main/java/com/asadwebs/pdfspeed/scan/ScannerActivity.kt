@@ -73,6 +73,8 @@ private fun ScannerFlow(onFinish: (List<File>) -> Unit, onCancel: () -> Unit) {
     var curCropped by remember { mutableStateOf<File?>(null) }
     var curPreCropped by remember { mutableStateOf(false) }
     var idFront by remember { mutableStateOf<File?>(null) }
+    var batch by remember { mutableStateOf(true) }
+    var resetToken by remember { mutableStateOf(0) }
 
     fun close() { if (pages.isEmpty()) onCancel() else onFinish(pages) }
 
@@ -131,11 +133,33 @@ private fun ScannerFlow(onFinish: (List<File>) -> Unit, onCancel: () -> Unit) {
         ScannerScreen(
             enabled = step == Step.CAMERA,
             backSide = idFront != null,
+            batchMode = batch,
+            onBatchChange = { batch = it },
+            resetToken = resetToken,
             onCaptured = { file, modeId ->
                 curRaw = file
                 curMode = modeId
-                Trace.log("scanner captured (mode=$modeId) -> crop step")
-                step = Step.CROP
+                if (batch) {
+                    // Batch: process with the mode's filter and go straight
+                    // back to a live camera — no crop/review stop, no
+                    // Next-page tap. The page can still be edited later
+                    // from the document itself.
+                    Trace.log("scanner captured (mode=$modeId) -> BATCH auto-process")
+                    scope.launch {
+                        val processed = try {
+                            withContext(Dispatchers.IO) { Imaging.processAuto(file, modeFilter(modeId), context.cacheDir) }
+                        } catch (t: Throwable) {
+                            Trace.log("batch process FAILED (${t.javaClass.simpleName}): ${t.message}")
+                            file
+                        }
+                        accept(processed, false)
+                        resetToken++
+                        Toast.makeText(context, "Page saved — camera is ready for the next page", Toast.LENGTH_SHORT).show()
+                    }
+                } else {
+                    Trace.log("scanner captured (mode=$modeId) -> crop step")
+                    step = Step.CROP
+                }
             },
             onClose = { close() }
         )
