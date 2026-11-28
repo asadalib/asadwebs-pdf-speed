@@ -48,8 +48,10 @@ dependencies {
     implementation("androidx.camera:camera-view:1.4.1")
     implementation("io.github.mayuce:AndroidDocumentScanner:1.6.1")
     // Explicit: our own live detector (DocDetector) uses OpenCV directly.
-    // Same artifact the scanner library already pulls transitively, so the
-    // APK gains no new native weight.
-    implementation("org.opencv:opencv:4.12.0")
+    // This is the SAME OpenCV artifact already in the tree transitively
+    // (4.5.2, quickbirdstudios) — declaring it changes nothing in the APK.
+    // (org.opencv:opencv:4.12.0 was tried first and broke the build with
+    // duplicate OpenCV classes/native libs — two OpenCVs cannot coexist.)
+    implementation("com.quickbirdstudios:opencv:4.5.2")
     debugImplementation("androidx.compose.ui:ui-tooling")
 }
