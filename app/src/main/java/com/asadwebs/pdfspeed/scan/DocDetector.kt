@@ -4,7 +4,6 @@ import android.graphics.Bitmap
 import android.graphics.PointF
 import org.opencv.android.OpenCVLoader
 import org.opencv.android.Utils
-import org.opencv.core.Core
 import org.opencv.core.Mat
 import org.opencv.core.MatOfFloat
 import org.opencv.core.MatOfInt
@@ -48,7 +47,7 @@ object DocDetector {
         if (!initTried) {
             synchronized(this) {
                 if (!initTried) {
-                    initOk = try { OpenCVLoader.initLocal() } catch (t: Throwable) { false }
+                    initOk = try { OpenCVLoader.initDebug() } catch (t: Throwable) { false }
                     initTried = true
                 }
             }
@@ -112,10 +111,9 @@ object DocDetector {
     private fun collect(edges: Mat, kernel: Mat, w: Int, h: Int, mats: MutableList<Mat>, out: MutableList<Cand>) {
         val closed = Mat(); mats.add(closed)
         Imgproc.morphologyEx(edges, closed, Imgproc.MORPH_CLOSE, kernel,
-            Point(-1.0, -1.0), 2, Core.BORDER_CONSTANT, Imgproc.morphologyDefaultBorderValue())
+            Point(-1.0, -1.0), 2)
         val dil = Mat(); mats.add(dil)
-        Imgproc.dilate(closed, dil, kernel, Point(-1.0, -1.0), 1,
-            Core.BORDER_CONSTANT, Imgproc.morphologyDefaultBorderValue())
+        Imgproc.dilate(closed, dil, kernel, Point(-1.0, -1.0), 1)
         val contours = mutableListOf<MatOfPoint>()
         val hier = Mat(); mats.add(hier)
         Imgproc.findContours(dil, contours, hier, Imgproc.RETR_EXTERNAL, Imgproc.CHAIN_APPROX_SIMPLE)
