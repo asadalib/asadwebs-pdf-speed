@@ -10,8 +10,8 @@ android {
         applicationId = "com.asadwebs.pdfspeed"
         minSdk = 24
         targetSdk = 35
-        versionCode = 2
-        versionName = "1.1"
+        versionCode = 3
+        versionName = "1.2"
         ndk { abiFilters.add("arm64-v8a") }
     }
     buildTypes {
@@ -47,5 +47,9 @@ dependencies {
     implementation("androidx.camera:camera-lifecycle:1.4.1")
     implementation("androidx.camera:camera-view:1.4.1")
     implementation("io.github.mayuce:AndroidDocumentScanner:1.6.1")
+    // Explicit: our own live detector (DocDetector) uses OpenCV directly.
+    // Same artifact the scanner library already pulls transitively, so the
+    // APK gains no new native weight.
+    implementation("org.opencv:opencv:4.12.0")
     debugImplementation("androidx.compose.ui:ui-tooling")
 }

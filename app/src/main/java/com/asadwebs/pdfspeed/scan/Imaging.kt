@@ -52,14 +52,35 @@ object Imaging {
     }
 
     // ---------- corner detection ----------
-    // Dual-strategy detector at 480px analysis width:
-    //  A) luminance blob (Otsu region -> hull -> quad), both polarities
-    //  B) edge region (Sobel edges -> dilate -> background flood fill -> largest
-    //     enclosed region -> hull -> quad)
-    // Candidates are scored by area x fill x rectangularity; the best wins.
+    // Primary engine is DocDetector (OpenCV, validated offline 7/7). The
+    // original hand-rolled heuristic below survives as detectCornersLegacy,
+    // used only when OpenCV cannot load on the device.
+
+    /** Full quad result (corners + frame coverage) for the live scanner's
+     *  auto-capture state machine; null when no document is found. */
+    fun detectQuad(src: Bitmap): DocDetector.Result? {
+        return try {
+            DocDetector.detect(src)
+        } catch (t: Throwable) {
+            val legacy = detectCornersLegacy(src) ?: return null
+            var minX = 1f; var maxX = 0f; var minY = 1f; var maxY = 0f
+            for (pt in legacy) {
+                minX = minOf(minX, pt.x); maxX = maxOf(maxX, pt.x)
+                minY = minOf(minY, pt.y); maxY = maxOf(maxY, pt.y)
+            }
+            DocDetector.Result(legacy, maxOf(maxX - minX, maxY - minY))
+        }
+    }
 
     /** Returns [TL, TR, BR, BL] normalized 0..1, or null when no document quad is found. */
-    fun detectCorners(src: Bitmap): Array<PointF>? {
+    fun detectCorners(src: Bitmap): Array<PointF>? = detectQuad(src)?.corners
+
+    /** Legacy dual-strategy detector at 480px analysis width:
+     *  A) luminance blob (Otsu region -> hull -> quad), both polarities
+     *  B) edge region (Sobel edges -> dilate -> background flood fill -> largest
+     *     enclosed region -> hull -> quad)
+     *  Candidates are scored by area x fill x rectangularity; the best wins. */
+    private fun detectCornersLegacy(src: Bitmap): Array<PointF>? {
         val dw = 480
         val dh = max(1, (src.height * dw / src.width))
         val small = Bitmap.createScaledBitmap(src, dw, dh, true)

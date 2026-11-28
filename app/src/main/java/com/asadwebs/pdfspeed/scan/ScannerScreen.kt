@@ -80,12 +80,71 @@ private class CapHolder {
     var seq: Int = 0
 }
 
-private class Stab {
-    var since: Long = 0
+private enum class AutoState { SEARCH, CLOSER, DO_NOT_MOVE }
+
+private class BorderSnap(val pts: Array<PointF>, val coverage: Float)
+
+/** The auto-capture brain: a small state machine over a ring of the last
+ *  five detected borders (the architecture mature scanners use — see
+ *  rea-study/FINDINGS.md). SEARCH looks for a border; CLOSER means the
+ *  document is too small in frame to capture well; DO_NOT_MOVE means the
+ *  borders agree and the shot is being timed. It replaces the old rule
+ *  "one smoothed quad agrees with itself for 900ms", which fired on any
+ *  steady rectangle — a table, a keyboard, a book — with no size,
+ *  validity or stillness gates at all. */
+private class ScanBrain {
     var lastRun: Long = 0
+    var state: AutoState = AutoState.SEARCH
+    var stateSince: Long = 0
+    var agreeSince: Long = 0
+    var searchSince: Long = 0
+    var cooldownUntil: Long = 0
     var hadFound: Boolean = false
     var smooth: Array<PointF>? = null
     var miss: Int = 0
+    val ring = ArrayDeque<BorderSnap?>()
+
+    fun push(snap: BorderSnap?) {
+        ring.addLast(snap)
+        while (ring.size > 5) ring.removeFirst()
+    }
+
+    /** All five slots hold a border and every corner stays within 0.03
+     *  (normalised) across the ring — the borders agree it is one steady
+     *  document. */
+    fun agreement(): Boolean {
+        if (ring.size < 5) return false
+        val snaps = ring.filterNotNull()
+        if (snaps.size < 5) return false
+        for (i in 0 until 4) {
+            var minX = 1f; var maxX = 0f; var minY = 1f; var maxY = 0f
+            for (sn in snaps) {
+                minX = minOf(minX, sn.pts[i].x); maxX = maxOf(maxX, sn.pts[i].x)
+                minY = minOf(minY, sn.pts[i].y); maxY = maxOf(maxY, sn.pts[i].y)
+            }
+            if (maxX - minX > 0.03f || maxY - minY > 0.03f) return false
+        }
+        return true
+    }
+
+    /** At least 4 of the last 5 borders are small in frame (coverage <= 0.5). */
+    fun tooSmall(): Boolean {
+        val snaps = ring.filterNotNull()
+        if (snaps.size < 4) return false
+        return snaps.count { it.coverage <= 0.5f } >= 4
+    }
+
+    fun reset(now: Long) {
+        state = AutoState.SEARCH
+        stateSince = now
+        agreeSince = 0
+        searchSince = now
+        hadFound = false
+        smooth = null
+        miss = 0
+        ring.clear()
+        if (cooldownUntil < now + 1200) cooldownUntil = now + 1200
+    }
 }
 
 /** CameraX scanner with live edge detection and steady-frame auto-capture.
@@ -118,7 +177,10 @@ fun ScannerScreen(onCaptured: (File, String) -> Unit, onClose: () -> Unit, backS
     var frozenState by remember { mutableStateOf(false) }
     val capHolder = remember { CapHolder() }
     var rebind by remember { mutableStateOf(0) }
-    val stab = remember { Stab() }
+    val brain = remember { ScanBrain() }
+    val stability = remember { DeviceStability(context.applicationContext) }
+    var autoState by remember { mutableStateOf(AutoState.SEARCH) }
+    var longSearch by remember { mutableStateOf(false) }
     val analysisExecutor = remember { Executors.newSingleThreadExecutor() }
     DisposableEffect(Unit) { onDispose { analysisExecutor.shutdown() } }
 
@@ -128,9 +190,16 @@ fun ScannerScreen(onCaptured: (File, String) -> Unit, onClose: () -> Unit, backS
         if (enabled) {
             busyState = false
             frozenState = false
-            stab.smooth = null; stab.since = 0; stab.miss = 0
+            brain.reset(System.currentTimeMillis())
+            autoState = AutoState.SEARCH
+            longSearch = false
+            liveCorners = null
+            stability.start()
+        } else {
+            stability.stop()
         }
     }
+    DisposableEffect(Unit) { onDispose { stability.stop() } }
 
     fun capture() {
         if (!enabled) { Trace.log("capture() ignored — scanner covered by an overlay"); return }
@@ -180,46 +249,98 @@ fun ScannerScreen(onCaptured: (File, String) -> Unit, onClose: () -> Unit, backS
         }
     }
 
-    /** Detection results land here (main thread): the displayed quad is an
-     *  exponentially smoothed one, and auto-capture arms only while fresh
-     *  detections keep AGREEING with it — raw per-frame quads jitter and
-     *  flap between candidates, which is why the old per-frame stability
-     *  test could never fill its 900ms window. */
-    fun onDetection(found: Array<PointF>?) {
+    /** Detection results land here (main thread). The displayed quad is
+     *  jitter-clamped per point (a corner that leaps keeps its old spot)
+     *  and exponentially smoothed; the auto-capture state machine reads a
+     *  ring of the last five borders and fires only when they agree, the
+     *  document fills enough of the frame, and the phone is still (the
+     *  analyzer pauses detection entirely while the phone moves). */
+    fun onDetection(found: DocDetector.Result?) {
         val now = System.currentTimeMillis()
         if (found == null) {
-            stab.miss++
-            if (stab.miss >= 2) {
-                if (stab.hadFound) Trace.log("live detection: lost")
-                stab.hadFound = false
-                stab.smooth = null
-                stab.since = 0
+            brain.miss++
+            brain.push(null)
+            brain.agreeSince = 0
+            if (brain.state == AutoState.DO_NOT_MOVE) {
+                brain.state = AutoState.SEARCH; brain.stateSince = now; autoState = AutoState.SEARCH
+            }
+            if (brain.miss >= 2) {
+                if (brain.hadFound) Trace.log("live detection: lost")
+                brain.hadFound = false
+                brain.smooth = null
                 liveCorners = null
             }
+            longSearch = now - brain.searchSince > 10000
             return
         }
-        stab.miss = 0
-        val prev = stab.smooth
-        val agreed = prev != null && (0 until 4).all { i ->
-            kotlin.math.abs(found[i].x - prev[i].x) + kotlin.math.abs(found[i].y - prev[i].y) < 0.07f
+        brain.miss = 0
+        // Jitter clamp, per point: a corner that leaps more than ~0.035 of
+        // the frame in one step keeps its previous position — the drawn
+        // border never dances even when single frames glitch.
+        val prev = brain.smooth
+        val clamped = Array(4) { i ->
+            val f = found.corners[i]
+            val pv = prev?.get(i)
+            if (pv != null && kotlin.math.hypot(f.x - pv.x, f.y - pv.y) > 0.035f) pv else f
         }
-        val sm: Array<PointF> = if (prev == null || !agreed) {
-            Array(4) { PointF(found[it].x, found[it].y) }
+        val sm: Array<PointF> = if (prev == null) {
+            Array(4) { PointF(clamped[it].x, clamped[it].y) }
         } else {
-            Array(4) { PointF(prev[it].x + 0.35f * (found[it].x - prev[it].x), prev[it].y + 0.35f * (found[it].y - prev[it].y)) }
+            Array(4) { PointF(prev[it].x + 0.35f * (clamped[it].x - prev[it].x), prev[it].y + 0.35f * (clamped[it].y - prev[it].y)) }
         }
-        stab.smooth = sm
+        brain.smooth = sm
         liveCorners = sm
-        if (!stab.hadFound) { stab.hadFound = true; Trace.log("live detection: FOUND") }
-        if (agreed) {
-            if (stab.since == 0L) stab.since = now
-            if (autoCap && enabled && !busyState && capHolder.capture != null && now - stab.since > 900) {
-                Trace.log("auto-capture firing (stable smoothed quad)")
-                capture()
+        if (!brain.hadFound) { brain.hadFound = true; Trace.log("live detection: FOUND") }
+        brain.searchSince = now
+        longSearch = false
+        brain.push(BorderSnap(clamped, found.coverage))
+
+        val agreed = brain.agreement()
+        if (!agreed) brain.agreeSince = 0 else if (brain.agreeSince == 0L) brain.agreeSince = now
+
+        when {
+            brain.tooSmall() -> {
+                if (brain.state != AutoState.CLOSER) {
+                    brain.state = AutoState.CLOSER; brain.stateSince = now; autoState = AutoState.CLOSER
+                }
             }
-        } else {
-            stab.since = 0
+            brain.state == AutoState.DO_NOT_MOVE -> {
+                if (!agreed) {
+                    brain.state = AutoState.SEARCH; brain.stateSince = now; autoState = AutoState.SEARCH
+                } else if (now - brain.stateSince > 800) {
+                    if (autoCap && enabled && !busyState && capHolder.capture != null && now >= brain.cooldownUntil) {
+                        Trace.log("auto-capture firing (borders agreed, steady, full enough)")
+                        brain.cooldownUntil = now + 2000
+                        brain.state = AutoState.SEARCH; brain.stateSince = now; autoState = AutoState.SEARCH
+                        brain.ring.clear(); brain.agreeSince = 0
+                        capture()
+                    }
+                }
+            }
+            else -> {
+                if (agreed && brain.agreeSince > 0 && now - brain.agreeSince > 500) {
+                    brain.state = AutoState.DO_NOT_MOVE; brain.stateSince = now; autoState = AutoState.DO_NOT_MOVE
+                } else if (brain.state != AutoState.SEARCH) {
+                    brain.state = AutoState.SEARCH; brain.stateSince = now; autoState = AutoState.SEARCH
+                }
+            }
         }
+    }
+
+    /** The phone is moving: detection is paused and any half-built
+     *  agreement is thrown away, so a shaky hand can never arm a shot. */
+    fun onUnstable() {
+        if (!brain.hadFound && brain.ring.isEmpty() && liveCorners == null) return
+        Trace.log("device moving — detection paused")
+        brain.ring.clear()
+        brain.smooth = null
+        brain.agreeSince = 0
+        brain.hadFound = false
+        brain.searchSince = System.currentTimeMillis()
+        if (brain.state != AutoState.SEARCH) {
+            brain.state = AutoState.SEARCH; brain.stateSince = System.currentTimeMillis(); autoState = AutoState.SEARCH
+        }
+        liveCorners = null
     }
 
     val gallery = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
@@ -254,7 +375,7 @@ fun ScannerScreen(onCaptured: (File, String) -> Unit, onClose: () -> Unit, backS
                     .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                     .setResolutionSelector(
                         ResolutionSelector.Builder()
-                            .setResolutionStrategy(ResolutionStrategy(android.util.Size(640, 480), ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER))
+                            .setResolutionStrategy(ResolutionStrategy(android.util.Size(800, 600), ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER))
                             .build()
                     )
                     .build()
@@ -265,14 +386,22 @@ fun ScannerScreen(onCaptured: (File, String) -> Unit, onClose: () -> Unit, backS
                     // per-pixel copy) before this check kept a CPU core
                     // saturated and starved the still-capture pipeline.
                     val now = System.currentTimeMillis()
-                    if (!enabled || frozenState || now - stab.lastRun < 400) { proxy.close(); return@setAnalyzer }
-                    stab.lastRun = now
+                    if (!enabled || frozenState || now - brain.lastRun < 200) { proxy.close(); return@setAnalyzer }
+                    brain.lastRun = now
+                    // While the phone is moving, detection is paused —
+                    // frames are dropped and any partial agreement is
+                    // discarded, so motion can never arm auto-capture.
+                    if (!stability.stable) {
+                        proxy.close()
+                        Handler(Looper.getMainLooper()).post { onUnstable() }
+                        return@setAnalyzer
+                    }
                     // Copy the frame out and release the proxy IMMEDIATELY —
                     // holding it open during detection starves the camera.
                     val bmp = try { Imaging.yuvToGray(proxy) } catch (e: Exception) { null } finally { proxy.close() }
                     if (bmp == null) return@setAnalyzer
                     try {
-                        val found = Imaging.detectCorners(Imaging.downscaleTo(bmp, 480))
+                        val found = Imaging.detectQuad(bmp)
                         Handler(Looper.getMainLooper()).post { onDetection(found) }
                     } catch (e: Exception) { /* next frame */ }
                     bmp.recycle()
@@ -390,8 +519,12 @@ fun ScannerScreen(onCaptured: (File, String) -> Unit, onClose: () -> Unit, backS
             Text(
                 when {
                     busyState -> "Capturing…"
+                    !stability.stable -> "Hold the phone steady"
+                    autoState == AutoState.CLOSER -> "Move closer — fill the frame with the document"
+                    autoState == AutoState.DO_NOT_MOVE -> "Hold steady — capturing…"
                     liveCorners != null && autoCap -> "Edges found — hold steady, capturing automatically"
                     liveCorners != null -> "Edges found"
+                    longSearch -> "No document found — try more light or a plainer background"
                     mode.id == "id" && backSide -> "Front saved — now scan the BACK side"
                     mode.id == "id" -> "Fill the frame with the card, front side first"
                     mode.id == "book" -> "Photograph the open spread — it splits into 2 pages"
